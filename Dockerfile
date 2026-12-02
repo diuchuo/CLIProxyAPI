@@ -1,3 +1,11 @@
+FROM golang:1.27.4-bookworm AS proxy-bridge-builder
+
+WORKDIR /proxybridge
+COPY proxybridge/go.mod proxybridge/go.sum ./
+RUN go mod download
+COPY proxybridge/*.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /cli-proxy-bridge .
+
 FROM golang:1.26-bookworm AS builder
 
 WORKDIR /app
@@ -23,6 +31,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certi
 RUN mkdir /CLIProxyAPI
 
 COPY --from=builder ./app/CLIProxyAPI /CLIProxyAPI/CLIProxyAPI
+COPY --from=proxy-bridge-builder /cli-proxy-bridge /usr/local/bin/cli-proxy-bridge
+COPY proxybridge/LICENSE proxybridge/NOTICE.txt /usr/local/share/doc/cli-proxy-bridge/
 
 COPY config.example.yaml /CLIProxyAPI/config.example.yaml
 

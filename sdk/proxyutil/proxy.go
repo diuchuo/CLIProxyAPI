@@ -53,7 +53,7 @@ func Parse(raw string) (Setting, error) {
 		return setting, nil
 	}
 
-	parsedURL, errParse := url.Parse(trimmed)
+	parsedURL, errParse := parseProxyURL(trimmed)
 	if errParse != nil {
 		setting.Mode = ModeInvalid
 		return setting, fmt.Errorf("parse proxy URL failed")
@@ -64,6 +64,12 @@ func Parse(raw string) (Setting, error) {
 	}
 
 	switch parsedURL.Scheme {
+	case "turn", "turns", "sstp":
+		if _, errTunnel := parseTunnelConfig(parsedURL); errTunnel != nil {
+			setting.Mode = ModeInvalid
+			return setting, errTunnel
+		}
+		fallthrough
 	case "socks5", "socks5h", "http", "https":
 		setting.Mode = ModeProxy
 		setting.URL = parsedURL
@@ -79,6 +85,10 @@ func Parse(raw string) (Setting, error) {
 func ValidRequestProxy(raw string) bool {
 	setting, errParse := Parse(raw)
 	if errParse != nil || setting.Mode != ModeProxy || setting.URL == nil {
+		return false
+	}
+	// Only operator-controlled configuration can select a local CA file.
+	if IsTunnelProxyScheme(setting.URL.Scheme) && setting.URL.Query().Has("ca") {
 		return false
 	}
 	if strings.TrimSpace(setting.URL.Hostname()) == "" {
@@ -128,6 +138,17 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 	case ModeDirect:
 		return NewDirectTransport(), setting.Mode, nil
 	case ModeProxy:
+		if IsTunnelProxyScheme(setting.URL.Scheme) {
+			config, errTunnel := parseTunnelConfig(setting.URL)
+			if errTunnel != nil {
+				return nil, setting.Mode, errTunnel
+			}
+			transport := NewDirectTransport()
+			transport.DialContext = (tunnelDialer{config: config}).DialContext
+			transport.DialTLSContext = nil
+			transport.DialTLS = nil
+			return transport, setting.Mode, nil
+		}
 		if setting.URL.Scheme == "socks5" || setting.URL.Scheme == "socks5h" {
 			var proxyAuth *proxy.Auth
 			if setting.URL.User != nil {
@@ -233,6 +254,13 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
 	case ModeDirect:
 		return proxy.Direct, setting.Mode, nil
 	case ModeProxy:
+		if IsTunnelProxyScheme(setting.URL.Scheme) {
+			config, errTunnel := parseTunnelConfig(setting.URL)
+			if errTunnel != nil {
+				return nil, setting.Mode, errTunnel
+			}
+			return tunnelDialer{config: config}, setting.Mode, nil
+		}
 		if setting.URL.Scheme == "http" || setting.URL.Scheme == "https" {
 			return &httpConnectDialer{proxyURL: setting.URL, dialer: proxy.Direct}, setting.Mode, nil
 		}
@@ -381,7 +409,7 @@ func Redact(raw string) string {
 		return trimmed
 	}
 
-	parsedURL, errParse := url.Parse(trimmed)
+	parsedURL, errParse := parseProxyURL(trimmed)
 	if errParse != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
 		return "<invalid proxy URL>"
 	}

@@ -1,0 +1,39 @@
+name: Fork Docker image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and verify Linux amd64 image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker build \
+            --build-arg "VERSION=sha-${GITHUB_SHA::12}" \
+            --build-arg "COMMIT=$GITHUB_SHA" \
+            --build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" .
+          docker run --rm --entrypoint /usr/local/bin/cli-proxy-bridge "$image" --version
+
+      - name: Publish image to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          digest_ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          printf 'Image `%s`\n\nDigest `%s`\n' "$IMAGE" "$digest_ref" >> "$GITHUB_STEP_SUMMARY"

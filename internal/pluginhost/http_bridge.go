@@ -236,7 +236,7 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 
 	var baseTransport *http.Transport
 	var explicitDirect bool
-	var isConfiguredSOCKS bool
+	var usesProxyDialContext bool
 	var builtByProxyutil bool
 	if proxyStr != "" {
 		setting, errParse := proxyutil.Parse(proxyStr)
@@ -255,8 +255,8 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 			}
 			baseTransport = builtTransport
 			builtByProxyutil = true
-			if setting.URL != nil && (strings.EqualFold(setting.URL.Scheme, "socks5") || strings.EqualFold(setting.URL.Scheme, "socks5h")) {
-				isConfiguredSOCKS = true
+			if setting.URL != nil && (strings.EqualFold(setting.URL.Scheme, "socks5") || strings.EqualFold(setting.URL.Scheme, "socks5h") || proxyutil.IsTunnelProxyScheme(setting.URL.Scheme)) {
+				usesProxyDialContext = true
 			}
 		default: // ModeInherit
 			proxyStr = ""
@@ -453,8 +453,8 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 					return nil, fmt.Errorf("HTTPS proxy TLS handshake: %w", errHandshake)
 				}
 				return httpwire.NewOrderedRequestConn(tlsConn, headerOrderFunc), nil
-			} else if isConfiguredSOCKS {
-				// Configured SOCKS5 proxy: origDialContext is already the SOCKS5 dialer from BuildHTTPTransport
+			} else if usesProxyDialContext {
+				// BuildHTTPTransport already configured origDialContext to tunnel the connection.
 				rawConn, errDial = origDialContext(dialCtx, network, addr)
 			} else if targetProxy != nil {
 				// Target is HTTPS; tunnel through the proxy (HTTP/HTTPS/SOCKS) to addr

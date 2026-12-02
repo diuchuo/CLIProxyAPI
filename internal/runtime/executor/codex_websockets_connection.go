@@ -289,21 +289,19 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 	}
 
 	switch setting.URL.Scheme {
-	case "socks5", "socks5h":
-		var proxyAuth *proxy.Auth
-		if setting.URL.User != nil {
-			username := setting.URL.User.Username()
-			password, _ := setting.URL.User.Password()
-			proxyAuth = &proxy.Auth{User: username, Password: password}
-		}
-		socksDialer, errSOCKS5 := proxy.SOCKS5("tcp", setting.URL.Host, proxyAuth, proxy.Direct)
-		if errSOCKS5 != nil {
-			log.Errorf("codex websockets executor: create SOCKS5 dialer failed: %v", errSOCKS5)
-			return dialer
-		}
+	case "socks5", "socks5h", "turn", "turns", "sstp":
+		proxyDialer, _, errDialer := proxyutil.BuildDialer(proxyURL)
 		dialer.Proxy = nil
-		dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-			return socksDialer.Dial(network, addr)
+		if errDialer != nil {
+			dialer.NetDialContext = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errDialer
+			}
+		} else if contextDialer, ok := proxyDialer.(proxy.ContextDialer); ok {
+			dialer.NetDialContext = contextDialer.DialContext
+		} else {
+			dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return proxyDialer.Dial(network, addr)
+			}
 		}
 	case "http", "https":
 		dialer.Proxy = http.ProxyURL(setting.URL)

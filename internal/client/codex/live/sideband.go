@@ -727,24 +727,18 @@ func newSidebandDialer(proxyURL string) *websocket.Dialer {
 	}
 
 	switch setting.URL.Scheme {
-	case "socks5", "socks5h":
-		var proxyAuth *xproxy.Auth
-		if setting.URL.User != nil {
-			username := setting.URL.User.Username()
-			password, _ := setting.URL.User.Password()
-			proxyAuth = &xproxy.Auth{User: username, Password: password}
-		}
-		socksDialer, errSOCKS5 := xproxy.SOCKS5("tcp", setting.URL.Host, proxyAuth, xproxy.Direct)
-		if errSOCKS5 != nil {
-			log.Errorf("codex live sideband: create SOCKS5 dialer failed: %v", errSOCKS5)
-			return dialer
-		}
+	case "socks5", "socks5h", "turn", "turns", "sstp":
+		proxyDialer, _, errDialer := proxyutil.BuildDialer(proxyURL)
 		dialer.Proxy = nil
-		if contextDialer, ok := socksDialer.(xproxy.ContextDialer); ok {
+		if errDialer != nil {
+			dialer.NetDialContext = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errDialer
+			}
+		} else if contextDialer, ok := proxyDialer.(xproxy.ContextDialer); ok {
 			dialer.NetDialContext = contextDialer.DialContext
 		} else {
-			dialer.NetDialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-				return socksDialer.Dial(network, address)
+			dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return proxyDialer.Dial(network, addr)
 			}
 		}
 	case "http", "https":
