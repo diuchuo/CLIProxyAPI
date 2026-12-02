@@ -835,8 +835,10 @@ func (a *Auth) ProxyInfo() string {
 	if proxyStr == "" {
 		return ""
 	}
-	if idx := strings.Index(proxyStr, "://"); idx > 0 {
-		return "via " + proxyStr[:idx] + " proxy"
+	scheme, _, _ := strings.Cut(proxyStr, ":")
+	switch strings.ToLower(scheme) {
+	case "http", "https", "socks5", "socks5h", "turn", "turns", "sstp":
+		return "via " + strings.ToLower(scheme) + " proxy"
 	}
 	return "via proxy"
 }

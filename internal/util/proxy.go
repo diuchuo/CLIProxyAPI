@@ -22,6 +22,7 @@ func SetProxy(cfg *config.SDKConfig, httpClient *http.Client) *http.Client {
 	transport, _, errBuild := proxyutil.BuildHTTPTransport(cfg.ProxyURL)
 	if errBuild != nil {
 		log.Errorf("%v", errBuild)
+		transport = proxyutil.RejectInvalidTunnelTransport(cfg.ProxyURL, errBuild)
 	}
 	if transport != nil {
 		httpClient.Transport = transport

@@ -23,6 +23,7 @@ const (
 	tunnelBridgeName           = "cli-proxy-bridge"
 	tunnelBridgeStartupTimeout = 40 * time.Second
 	tunnelBridgeIdleTimeout    = 5 * time.Minute
+	tunnelBridgeStartupBackoff = 2 * time.Second
 	maxTunnelBridges           = 64
 )
 
@@ -47,28 +48,32 @@ func (d tunnelDialer) DialContext(ctx context.Context, network, address string) 
 		return nil, fmt.Errorf("%s proxy only supports TCP", d.config.Scheme)
 	}
 
-	bridge, errAcquire := tunnelBridges.acquire(d.config)
+	key, caBundle, errCA := tunnelBridgeConfig(d.config)
+	if errCA != nil {
+		return nil, errCA
+	}
+	bridge, errAcquire := tunnelBridges.acquire(key, caBundle)
 	if errAcquire != nil {
 		return nil, errAcquire
 	}
 	select {
 	case <-ctx.Done():
-		tunnelBridges.release(d.config, bridge)
+		tunnelBridges.release(key, bridge)
 		return nil, ctx.Err()
 	case <-bridge.ready:
 	}
 
 	if bridge.err != nil {
-		tunnelBridges.release(d.config, bridge)
+		tunnelBridges.release(key, bridge)
 		return nil, bridge.err
 	}
 	conn, errDial := bridge.dialer.DialContext(ctx, "tcp", address)
 	if errDial != nil {
-		tunnelBridges.release(d.config, bridge)
+		tunnelBridges.release(key, bridge)
 		return nil, fmt.Errorf("%s proxy TCP connection failed: %w", d.config.Scheme, errDial)
 	}
 
-	return &tunnelConn{Conn: conn, release: func() { tunnelBridges.release(d.config, bridge) }}, nil
+	return &tunnelConn{Conn: conn, release: func() { tunnelBridges.release(key, bridge) }}, nil
 }
 
 type tunnelConn struct {
@@ -89,30 +94,45 @@ type tunnelBridge struct {
 	err    error
 
 	// Protected by the pool mutex.
-	refs int
-	idle *time.Timer
-	stop context.CancelFunc
+	refs    int
+	idle    *time.Timer
+	stop    context.CancelFunc
+	retryAt time.Time
 }
 
 type tunnelBridgePool struct {
 	mu      sync.Mutex
-	entries map[tunnelConfig]*tunnelBridge
+	entries map[tunnelBridgeKey]*tunnelBridge
 }
 
-var tunnelBridges = tunnelBridgePool{entries: make(map[tunnelConfig]*tunnelBridge)}
+var tunnelBridges = tunnelBridgePool{entries: make(map[tunnelBridgeKey]*tunnelBridge)}
 
-func (p *tunnelBridgePool) acquire(config tunnelConfig) (*tunnelBridge, error) {
+func (p *tunnelBridgePool) acquire(key tunnelBridgeKey, caBundle []byte) (*tunnelBridge, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	bridge := p.entries[config]
+	bridge := p.entries[key]
+	if bridge != nil && !bridge.retryAt.IsZero() {
+		if time.Now().Before(bridge.retryAt) {
+			return nil, bridge.err
+		}
+		p.remove(key, bridge)
+		bridge = nil
+	}
 	if bridge == nil {
+		if key.config.CAFile != "" {
+			// A new SSTP session may need the seat held by an idle helper
+			// using the previous CA. Keep in-flight connections draining.
+			for oldKey, oldBridge := range p.entries {
+				if oldKey.config == key.config && oldKey.caDigest != key.caDigest && oldBridge.refs == 0 {
+					p.remove(oldKey, oldBridge)
+				}
+			}
+		}
 		if len(p.entries) >= maxTunnelBridges {
 			// A configuration change can claim the slot of an unused helper.
 			for idleConfig, idleBridge := range p.entries {
 				if idleBridge.refs == 0 {
-					idleBridge.idle.Stop()
-					delete(p.entries, idleConfig)
-					idleBridge.stop()
+					p.remove(idleConfig, idleBridge)
 					break
 				}
 			}
@@ -122,8 +142,8 @@ func (p *tunnelBridgePool) acquire(config tunnelConfig) (*tunnelBridge, error) {
 		}
 		ctx, stop := context.WithCancel(context.Background())
 		bridge = &tunnelBridge{ready: make(chan struct{}), stop: stop}
-		p.entries[config] = bridge
-		go p.run(ctx, config, bridge)
+		p.entries[key] = bridge
+		go p.run(ctx, key, caBundle, bridge)
 	}
 	if bridge.idle != nil {
 		bridge.idle.Stop()
@@ -133,47 +153,69 @@ func (p *tunnelBridgePool) acquire(config tunnelConfig) (*tunnelBridge, error) {
 	return bridge, nil
 }
 
-func (p *tunnelBridgePool) release(config tunnelConfig, bridge *tunnelBridge) {
+func (p *tunnelBridgePool) release(key tunnelBridgeKey, bridge *tunnelBridge) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	bridge.refs--
-	if bridge.refs != 0 || p.entries[config] != bridge {
+	if bridge.refs != 0 || p.entries[key] != bridge {
 		return
 	}
+	select {
+	case <-bridge.ready:
+	default:
+		// Startup belongs to the waiting dials. An abandoned handshake can
+		// be interrupted without affecting an established tunnel.
+		p.remove(key, bridge)
+		return
+	}
+
+	idleFor := tunnelBridgeIdleTimeout
+	if !bridge.retryAt.IsZero() {
+		idleFor = time.Until(bridge.retryAt)
+	}
 	var timer *time.Timer
-	timer = time.AfterFunc(tunnelBridgeIdleTimeout, func() {
+	timer = time.AfterFunc(idleFor, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.entries[config] == bridge && bridge.idle == timer {
-			delete(p.entries, config)
-			bridge.stop()
+		if p.entries[key] == bridge && bridge.idle == timer {
+			p.remove(key, bridge)
 		}
 	})
 	bridge.idle = timer
 }
 
-func (p *tunnelBridgePool) run(ctx context.Context, config tunnelConfig, bridge *tunnelBridge) {
-	defer bridge.stop()
-	dialer, cmd, input, errStart := startTunnelBridge(ctx, bridge.stop, config)
-	if errStart == nil {
-		bridge.dialer = dialer
-		close(bridge.ready)
-		_ = cmd.Wait()
-		_ = input.Close()
-	}
-
-	p.mu.Lock()
-	if p.entries[config] == bridge {
-		delete(p.entries, config)
-	}
+// remove is called with the pool locked and the entry still installed.
+func (p *tunnelBridgePool) remove(key tunnelBridgeKey, bridge *tunnelBridge) {
+	delete(p.entries, key)
 	if bridge.idle != nil {
 		bridge.idle.Stop()
 	}
+	bridge.stop()
+}
+
+func (p *tunnelBridgePool) run(ctx context.Context, key tunnelBridgeKey, caBundle []byte, bridge *tunnelBridge) {
+	defer bridge.stop()
+	dialer, cmd, input, errStart := startTunnelBridge(ctx, bridge.stop, key.config, caBundle)
+	p.mu.Lock()
+	bridge.dialer = dialer
+	bridge.err = errStart
+	if errStart != nil {
+		bridge.retryAt = time.Now().Add(tunnelBridgeStartupBackoff)
+	}
+	close(bridge.ready)
 	p.mu.Unlock()
 	if errStart != nil {
-		bridge.err = errStart
-		close(bridge.ready)
+		return
 	}
+
+	_ = cmd.Wait()
+	_ = input.Close()
+
+	p.mu.Lock()
+	if p.entries[key] == bridge {
+		p.remove(key, bridge)
+	}
+	p.mu.Unlock()
 }
 
 func tunnelBridgePath() (string, error) {
@@ -192,10 +234,20 @@ func tunnelBridgePath() (string, error) {
 	return exec.LookPath(tunnelBridgeName)
 }
 
-func startTunnelBridge(ctx context.Context, stop context.CancelFunc, config tunnelConfig) (proxy.ContextDialer, *exec.Cmd, *os.File, error) {
+func startTunnelBridge(ctx context.Context, stop context.CancelFunc, config tunnelConfig, caBundle []byte) (proxy.ContextDialer, *exec.Cmd, *os.File, error) {
 	path, errPath := tunnelBridgePath()
 	if errPath != nil {
 		return nil, nil, nil, errors.New("cli-proxy-bridge is unavailable: install it or set CLIPROXY_PROXY_BRIDGE")
+	}
+	if caBundle != nil {
+		// The child reads the exact bundle used for the pool key, even if
+		// the operator replaces the original PEM file during its handshake.
+		snapshot, errSnapshot := spoolTunnelCA(caBundle)
+		if errSnapshot != nil {
+			return nil, nil, nil, errSnapshot
+		}
+		defer os.Remove(snapshot)
+		config.CAFile = snapshot
 	}
 	inputReader, inputWriter, errInput := os.Pipe()
 	if errInput != nil {
@@ -219,6 +271,8 @@ func startTunnelBridge(ctx context.Context, stop context.CancelFunc, config tunn
 	cmd := exec.CommandContext(ctx, path)
 	cmd.Stdin = inputReader
 	cmd.Stdout = outputWriter
+	cmd.Stderr = &tunnelDiagnostics{scheme: config.Scheme}
+	cmd.WaitDelay = time.Second
 	if errStart := cmd.Start(); errStart != nil {
 		return nil, nil, nil, fmt.Errorf("start cli-proxy-bridge: %w", errStart)
 	}
@@ -233,17 +287,28 @@ func startTunnelBridge(ctx context.Context, stop context.CancelFunc, config tunn
 
 	timer := time.AfterFunc(tunnelBridgeStartupTimeout, stop)
 	defer timer.Stop()
+	stopStartupIO := context.AfterFunc(ctx, func() {
+		_ = inputWriter.Close()
+		_ = outputReader.Close()
+	})
+	defer stopStartupIO()
 	config.SOCKSKey = rand.Text()
 	data, errEncode := json.Marshal(config)
 	if errEncode != nil || len(data) >= 65536 {
 		return nil, nil, nil, errors.New("invalid or oversized proxy bridge configuration")
 	}
 	if _, errWrite := inputWriter.Write(append(data, '\n')); errWrite != nil {
+		if ctx.Err() != nil {
+			return nil, nil, nil, ctx.Err()
+		}
 		return nil, nil, nil, errors.New("could not send configuration to cli-proxy-bridge")
 	}
 	response, errRead := bufio.NewReaderSize(outputReader, 128).ReadSlice('\n')
 	if !timer.Stop() {
 		return nil, nil, nil, fmt.Errorf("%s proxy bridge startup timed out", config.Scheme)
+	}
+	if errContext := ctx.Err(); errContext != nil {
+		return nil, nil, nil, errContext
 	}
 	if errRead != nil {
 		return nil, nil, nil, fmt.Errorf("%s proxy bridge exited before it was ready", config.Scheme)

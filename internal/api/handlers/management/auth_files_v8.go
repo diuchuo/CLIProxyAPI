@@ -98,6 +98,10 @@ func validateOAuthSessionProxyURL(raw string) (string, error) {
 	if errParse != nil || setting.Mode != proxyutil.ModeProxy || setting.URL == nil {
 		return "", fmt.Errorf("invalid proxy_url")
 	}
+	// Parse validates tunnel options and ValidRequestProxy rejects local CA files.
+	if proxyutil.IsTunnelProxyScheme(setting.URL.Scheme) {
+		return trimmed, nil
+	}
 	if strings.HasSuffix(setting.URL.Host, ":") {
 		return "", fmt.Errorf("invalid proxy_url")
 	}

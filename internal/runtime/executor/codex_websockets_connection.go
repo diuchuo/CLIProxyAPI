@@ -276,6 +276,10 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 	setting, errParse := proxyutil.Parse(proxyURL)
 	if errParse != nil {
 		log.Errorf("codex websockets executor: %v", errParse)
+		if rejected := proxyutil.RejectInvalidTunnel(proxyURL, errParse); rejected != nil {
+			dialer.Proxy = nil
+			dialer.NetDialContext = rejected.DialContext
+		}
 		return dialer
 	}
 

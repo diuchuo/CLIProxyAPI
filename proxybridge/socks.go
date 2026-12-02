@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -24,6 +26,7 @@ func serveSOCKS(ctx context.Context, listener net.Listener, key string, dial dia
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 
+	handshakes := make(chan struct{}, 128)
 	slots := make(chan struct{}, 128)
 	retries := 0
 	for {
@@ -47,15 +50,25 @@ func serveSOCKS(ctx context.Context, listener net.Listener, key string, dial dia
 		retries = 0
 
 		select {
-		case slots <- struct{}{}:
+		case handshakes <- struct{}{}:
 			workers.Go(func() {
-				defer func() {
-					_ = conn.Close()
-					<-slots
-				}()
+				defer conn.Close()
 				stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
 				defer stopConn()
-				handleSOCKS(ctx, conn, key, dial)
+
+				target, ok := readSOCKSTarget(conn, key)
+				<-handshakes
+				if !ok {
+					return
+				}
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+					connectSOCKSTarget(ctx, conn, target, dial)
+				default:
+					reportDialFailure("bridge_overloaded")
+					_ = socksReply(conn, 1)
+				}
 			})
 		default:
 			_ = conn.Close()
@@ -107,19 +120,19 @@ func authenticateSOCKS(conn net.Conn, key string) bool {
 	return errWrite == nil
 }
 
-func handleSOCKS(ctx context.Context, conn net.Conn, key string, dial dialFunc) {
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+func readSOCKSTarget(conn net.Conn, key string) (string, bool) {
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if !authenticateSOCKS(conn, key) {
-		return
+		return "", false
 	}
 
 	var request [4]byte
 	if _, errRead := io.ReadFull(conn, request[:]); errRead != nil || request[0] != 5 || request[2] != 0 {
-		return
+		return "", false
 	}
 	if request[1] != 1 {
 		_ = socksReply(conn, 7) // CONNECT is the only supported command.
-		return
+		return "", false
 	}
 	var host string
 	switch request[3] {
@@ -130,34 +143,70 @@ func handleSOCKS(ctx context.Context, conn net.Conn, key string, dial dialFunc) 
 		}
 		addr := make(net.IP, size)
 		if _, errRead := io.ReadFull(conn, addr); errRead != nil {
-			return
+			return "", false
 		}
 		host = addr.String()
 	case 3:
 		var length [1]byte
 		if _, errRead := io.ReadFull(conn, length[:]); errRead != nil || length[0] == 0 {
-			return
+			return "", false
 		}
 		addr := make([]byte, int(length[0]))
 		if _, errRead := io.ReadFull(conn, addr); errRead != nil {
-			return
+			return "", false
 		}
 		host = string(addr)
 	default:
 		_ = socksReply(conn, 8)
-		return
+		return "", false
 	}
 	var port [2]byte
 	if _, errRead := io.ReadFull(conn, port[:]); errRead != nil {
-		return
+		return "", false
 	}
 
+	return net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))), true
+}
+
+func connectSOCKSTarget(ctx context.Context, conn net.Conn, target string, dial dialFunc) {
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	upstream, errDial := dial(dialCtx, net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
+	defer cancel()
+
+	// Refresh the SOCKS read deadline for the upstream setup phase.
+	_ = conn.SetReadDeadline(time.Time{})
+	// The parent waits for a successful CONNECT reply before sending its
+	// payload. Observe an abandoned client while the upstream dial runs.
+	// Keep any early data buffered so the stream still starts at byte zero.
+	reader := bufio.NewReader(conn)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		if _, errRead := reader.Peek(1); errRead != nil && !errors.Is(errRead, os.ErrDeadlineExceeded) {
+			cancel()
+		}
+	}()
+
+	upstream, errDial := dial(dialCtx, target)
+	// Interrupt and join the observer before handing the stream to relay.
+	if errDeadline := conn.SetReadDeadline(time.Now()); errDeadline != nil {
+		_ = conn.Close()
+	}
+	<-readDone
+	if errContext := dialCtx.Err(); errContext != nil {
+		if upstream != nil {
+			_ = upstream.Close()
+		}
+		errDial = errContext
+	}
 	cancel()
+
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if errDial != nil {
-		_ = socksReply(conn, 1)
+		code := dialFailureCode(errDial)
+		if code != "" {
+			reportDialFailure(code)
+			_ = socksReply(conn, socksDialFailureReply(code))
+		}
 		return
 	}
 	defer upstream.Close()
@@ -167,7 +216,26 @@ func handleSOCKS(ctx context.Context, conn net.Conn, key string, dial dialFunc) 
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
+	if reader.Buffered() != 0 {
+		conn = &bufferedSOCKSConn{Conn: conn, reader: reader}
+	}
 	relay(conn, upstream)
+}
+
+type bufferedSOCKSConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedSOCKSConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
+
+func (c *bufferedSOCKSConn) CloseWrite() error {
+	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return conn.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 func relay(a, b net.Conn) {

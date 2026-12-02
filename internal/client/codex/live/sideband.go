@@ -715,6 +715,10 @@ func newSidebandDialer(proxyURL string) *websocket.Dialer {
 	setting, errParse := proxyutil.Parse(proxyURL)
 	if errParse != nil {
 		log.Errorf("codex live sideband: %v", errParse)
+		if rejected := proxyutil.RejectInvalidTunnel(proxyURL, errParse); rejected != nil {
+			dialer.Proxy = nil
+			dialer.NetDialContext = rejected.DialContext
+		}
 		return dialer
 	}
 	switch setting.Mode {

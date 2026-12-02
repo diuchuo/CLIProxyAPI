@@ -10,7 +10,7 @@ package main
 // the allocation succeeded.
 //
 // At startup the bridge probes the server with one raw Allocate request.
-// Success selects the raw dialer below; an error response (401/438/...)
+// Success selects the raw dialer below and an authentication challenge
 // selects the Pion client. The raw dialer mirrors Pion's RFC 6062 flow
 // without credentials: Allocate, Connect(peer), then a second connection
 // running ConnectionBind, followed by application bytes and periodic
@@ -145,14 +145,23 @@ func stunError(response *stun.Message) error {
 	return fmt.Errorf("%s", response.Type)
 }
 
-// detectTURNMode probes the server once: a success response to an
-// unauthenticated Allocate selects the anonymous dialer; any error response
-// (401/438/300/...) selects the Pion client, which handles the standard
-// credential flow.
-func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mode string, err error) {
-	// Bound the unauthenticated probe even when the caller provides no deadline.
+var errTURNAddressFamily = errors.New("turn_address_family_unsupported")
+
+// A TURN endpoint may accept allocations only for one address family.
+func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
+	mode, errProbe := probeTURNMode(ctx, c, tlsConfig, true)
+	if errors.Is(errProbe, errTURNAddressFamily) {
+		mode, errProbe = probeTURNMode(ctx, c, tlsConfig, false)
+	}
+	if parent.Err() != nil {
+		return "", parent.Err()
+	}
+	return mode, errProbe
+}
+
+func probeTURNMode(ctx context.Context, c config, tlsConfig *tls.Config, ipv4 bool) (mode string, err error) {
 	control, _, err := dialServer(ctx, net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), tlsConfig)
 	if err != nil {
 		return "", err
@@ -164,15 +173,11 @@ func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mo
 	}
 	defer func() {
 		clear() // probe sockets are not transferred
-		// An internal timeout during best-effort release does not erase the
-		// observed mode, but explicit caller shutdown must not report it as ready.
-		if cause := parent.Err(); cause != nil {
-			mode, err = "", cause
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
 		}
 	}()
-	// Most open relays are IPv4-only; probe the IPv4 family first and fall
-	// back to the Pion client whenever the server answers with an error.
-	response, err := rawSTUNTransaction(control, allocateRequest(true))
+	response, err := rawSTUNTransaction(control, allocateRequest(ipv4))
 	if err != nil {
 		return "", err
 	}
@@ -191,7 +196,16 @@ func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mo
 		_, _ = rawSTUNTransaction(control, release)
 		return "anonymous", nil
 	}
-	return "pion", nil
+	var code stun.ErrorCodeAttribute
+	if errCode := code.GetFrom(response); errCode == nil {
+		switch code.Code {
+		case stun.CodeUnauthorized, stun.CodeStaleNonce:
+			return "pion", nil
+		case stun.CodeAddrFamilyNotSupported:
+			return "", errTURNAddressFamily
+		}
+	}
+	return "", errors.New("turn_allocate_failed_check_credentials_and_rfc6062")
 }
 
 type rawAllocation struct {
@@ -322,7 +336,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	if response.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_allocate_failed: %w", stunError(response))
+		return nil, protocolError{"turn_allocate_failed_check_credentials_and_rfc6062", stunError(response)}
 	}
 	grantedAt := time.Now()
 	lifetime := 600 * time.Second
@@ -350,7 +364,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	if response.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_permission_failed: %w", stunError(response))
+		return nil, protocolError{"turn_connect_failed_check_peer_policy", stunError(response)}
 	}
 
 	connect := stun.MustBuild(
@@ -364,7 +378,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 		return nil, err
 	}
 	if response.Type.Class != stun.ClassSuccessResponse {
-		return nil, fmt.Errorf("turn_connect_failed: %w", stunError(response))
+		return nil, protocolError{"turn_connect_failed_check_peer_policy", stunError(response)}
 	}
 	cid, err := response.Get(stun.AttrConnectionID)
 	if err != nil || len(cid) != 4 {

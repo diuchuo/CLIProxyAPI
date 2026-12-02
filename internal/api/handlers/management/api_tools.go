@@ -1014,7 +1014,10 @@ func buildProxyTransport(proxyStr string) *http.Transport {
 	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyStr)
 	if errBuild != nil {
 		log.WithError(errBuild).Debug("build proxy transport failed")
-		return nil
+		return proxyutil.RejectInvalidTunnelTransport(proxyStr, errBuild)
+	}
+	if transport != nil && proxyutil.IsTunnelProxyURL(proxyStr) {
+		transport.DisableKeepAlives = true
 	}
 	return transport
 }

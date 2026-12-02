@@ -97,7 +97,14 @@ func run(ctx context.Context, input io.Reader, output io.Writer) error {
 		}
 		mode, errProbe := detectTURNMode(ctx, cfg, tlsConfig)
 		if errProbe != nil {
-			return errors.New("turn_probe_failed_check_server")
+			code := dialFailureCode(errProbe)
+			if code == "" {
+				code = "turn_probe_interrupted"
+			}
+			return errors.New(code)
+		}
+		if mode == "pion" && (cfg.Username == "" || cfg.Password == "") {
+			return errors.New("turn_authentication_required")
 		}
 		dial = func(dialCtx context.Context, target string) (net.Conn, error) {
 			return dialResolved(dialCtx, target, false, func(targetCtx context.Context, addr *net.TCPAddr) (net.Conn, error) {

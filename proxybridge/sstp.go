@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -84,6 +85,10 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		// misreported as a timeout and misdirect debugging.
 		if errors.Is(err, client.ErrAuth) {
 			return nil, nil, errors.New("sstp_auth_failed_requires_mschapv2")
+		}
+		var verificationErr *tls.CertificateVerificationError
+		if errors.As(err, &verificationErr) {
+			return nil, nil, errors.New("server_tls_failed_check_ca_sni")
 		}
 		var timeout net.Error
 		if handshakeCtx.Err() != nil || (errors.As(err, &timeout) && timeout.Timeout()) {

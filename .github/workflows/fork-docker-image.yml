@@ -8,11 +8,17 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/tunnel-tests.yml
+    permissions:
+      contents: read
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 

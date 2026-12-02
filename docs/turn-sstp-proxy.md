@@ -28,7 +28,9 @@ Supported query parameters
 - TURN and TURNS accept `transport=tcp` and an optional `realm`.
 - TURNS and SSTP verify the server certificate using its hostname by default.
   `sni` overrides the name. An operator can add `ca=/path/to/roots.pem` in
-  configuration. SSTP custom roots require Linux. For a test server,
+  configuration. Use a PEM file up to 4 MiB. Replace it atomically to make
+  new connections use the updated roots while existing connections drain.
+  SSTP custom roots require Linux. For a test server,
   `insecure=true` explicitly disables verification.
 - SSTP accepts `mtu` from 576 to 1400 and defaults to 1400.
 
@@ -52,7 +54,18 @@ location. CLIProxyAPI starts the helper on demand and shares it between
 connections using the same node settings. The parent sends node credentials
 through stdin and authenticates to the helper's dynamic loopback SOCKS5 port
 with a generated key. It retires a helper five minutes after its last
-connection closes. Bridge or tunnel failures surface as connection errors.
+connection closes. Explicit tunnel configuration errors and connection
+failures are returned to the caller. A failed bridge startup is cached
+briefly to prevent repeated handshakes during an outage.
+
+One-off executor transports close their idle tunnel connections. Configure
+the existing per-credential connection pool to reuse connections between
+requests. The bridge retains up to 128 simultaneous established or dialing
+TCP connections per node and records rate-limited diagnostic codes when a
+connection fails. Closing the SOCKS client during setup interrupts the
+upstream dial. One-off executor transports propagate execution cancellation
+to that connection.
+
 SSTP runs its network stack in user space and requires no TUN device or
 network administration privileges.
 

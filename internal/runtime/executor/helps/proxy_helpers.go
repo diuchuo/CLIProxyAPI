@@ -45,7 +45,7 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 
 	// Priority 1 & 2: Explicit proxy URL takes precedence over context RoundTripper.
 	if proxyURL != "" {
-		if transport := pooledProxyTransport(proxyURL, cfg, auth); transport != nil {
+		if transport := standardProxyTransport(ctx, proxyURL, cfg, auth); transport != nil {
 			httpClient.Transport = transport
 			return httpClient
 		}
@@ -211,17 +211,30 @@ func RetireProxyPoolPublisher(publisher uint64) {
 func ResetProxyTransports() { proxyTransportCache.Purge() }
 
 func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth) *http.Transport {
+	return standardProxyTransport(nil, proxyURL, cfg, auth)
+}
+
+func standardProxyTransport(ctx context.Context, proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth) *http.Transport {
 	tr, pooled := pooledTransport(proxyPoolKindStandard, proxyURL, cfg, auth, func() (*http.Transport, error) {
 		return buildPooledBaseTransport(proxyURL)
 	})
 	if pooled {
+		if tr != nil && tr.DisableKeepAlives && ctx != nil && ctx.Done() != nil && proxyutil.IsTunnelProxyURL(proxyURL) {
+			// A clone also covers embedders whose cached default transport
+			// disables keep-alives. Never bind a shared transport to one call.
+			tr = tr.Clone()
+			scopeTunnelDial(tr, ctx)
+		}
 		return tr
 	}
-	// Off unless this credential carries a connection-pool block. There is
-	// deliberately no global switch: pooling one api key must never change the
-	// transport lifecycle of another provider or OAuth identity. Without the
-	// block every request keeps the historical behavior of a fresh transport.
-	return buildProxyTransport(proxyURL)
+	transport := buildProxyTransport(proxyURL)
+	if transport != nil && proxyutil.IsTunnelProxyURL(proxyURL) {
+		// This transport has no pool owner. Its idle sockets would otherwise
+		// reserve relay capacity until net/http's idle timer expires.
+		transport.DisableKeepAlives = true
+		scopeTunnelDial(transport, ctx)
+	}
+	return transport
 }
 
 // pooledTransport resolves one credential's pool for a transport kind. pooled is
@@ -605,7 +618,7 @@ func buildProxyTransport(proxyURL string) *http.Transport {
 	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
 	if errBuild != nil {
 		log.Errorf("%v", errBuild)
-		return nil
+		return proxyutil.RejectInvalidTunnelTransport(proxyURL, errBuild)
 	}
 	return transport
 }

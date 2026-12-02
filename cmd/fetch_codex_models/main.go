@@ -277,8 +277,15 @@ func fetchModels(ctx context.Context, auth *coreauth.Auth, accessToken, clientVe
 
 	httpClient := &http.Client{}
 	if auth != nil {
-		if transport, _, errProxy := proxyutil.BuildHTTPTransport(auth.ProxyURL); errProxy == nil && transport != nil {
+		transport, _, errProxy := proxyutil.BuildHTTPTransport(auth.ProxyURL)
+		if proxyutil.IsTunnelProxyURL(auth.ProxyURL) && errProxy != nil {
+			return nil, 0, errProxy
+		}
+		if errProxy == nil && transport != nil {
 			httpClient.Transport = transport
+			if proxyutil.IsTunnelProxyURL(auth.ProxyURL) {
+				defer transport.CloseIdleConnections()
+			}
 		}
 	}
 

@@ -62,6 +62,9 @@ func newUtlsRoundTripper(proxyURL string) *utlsRoundTripper {
 		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
 		if errBuild != nil {
 			log.Errorf("utls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
+			if rejected := proxyutil.RejectInvalidTunnel(proxyURL, errBuild); rejected != nil {
+				dialer = rejected
+			}
 		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
 			dialer = proxyDialer
 		}
@@ -340,6 +343,9 @@ func claudeCodeDialer(proxyURL string) proxy.Dialer {
 		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
 		if errBuild != nil {
 			log.Errorf("claude tls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
+			if rejected := proxyutil.RejectInvalidTunnel(proxyURL, errBuild); rejected != nil {
+				dialer = rejected
+			}
 		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
 			dialer = proxyDialer
 		}

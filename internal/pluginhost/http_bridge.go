@@ -237,6 +237,7 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 	var baseTransport *http.Transport
 	var explicitDirect bool
 	var usesProxyDialContext bool
+	var usesTunnelBridge bool
 	var builtByProxyutil bool
 	if proxyStr != "" {
 		setting, errParse := proxyutil.Parse(proxyStr)
@@ -255,9 +256,8 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 			}
 			baseTransport = builtTransport
 			builtByProxyutil = true
-			if setting.URL != nil && (strings.EqualFold(setting.URL.Scheme, "socks5") || strings.EqualFold(setting.URL.Scheme, "socks5h") || proxyutil.IsTunnelProxyScheme(setting.URL.Scheme)) {
-				usesProxyDialContext = true
-			}
+			usesTunnelBridge = proxyutil.IsTunnelProxyScheme(setting.URL.Scheme)
+			usesProxyDialContext = usesTunnelBridge || setting.URL.Scheme == "socks5" || setting.URL.Scheme == "socks5h"
 		default: // ModeInherit
 			proxyStr = ""
 		}
@@ -318,7 +318,7 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 	}
 
 	var callerTLSDialer func(context.Context, string, string) (net.Conn, error)
-	if ctxTransport != nil {
+	if ctxTransport != nil && !usesTunnelBridge {
 		if ctxTransport.DialTLSContext != nil {
 			callerTLSDialer = ctxTransport.DialTLSContext
 		} else if ctxTransport.DialTLS != nil {
@@ -405,9 +405,13 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 
 		baseTransport.DialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 			currentReq := reqHolder.get()
-			targetProxy, errProxy := resolveProxyForRequest(currentReq, c.auth, cfg, origProxyFunc)
-			if errProxy != nil {
-				return nil, errProxy
+			var targetProxy *url.URL
+			if !usesTunnelBridge {
+				var errProxy error
+				targetProxy, errProxy = resolveProxyForRequest(currentReq, c.auth, cfg, origProxyFunc)
+				if errProxy != nil {
+					return nil, errProxy
+				}
 			}
 
 			isTargetHTTPS := currentReq != nil && currentReq.URL != nil && currentReq.URL.Scheme == "https"

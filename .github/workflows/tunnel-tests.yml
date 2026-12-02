@@ -1,0 +1,54 @@
+name: Outbound tunnel tests
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - ".github/workflows/tunnel-tests.yml"
+      - ".github/workflows/fork-docker-image.yml"
+      - "go.mod"
+      - "go.sum"
+      - "proxybridge/**"
+      - "sdk/proxyutil/**"
+      - "sdk/cliproxy/**"
+      - "internal/runtime/executor/**"
+      - "internal/client/codex/live/**"
+      - "internal/auth/claude/**"
+      - "internal/api/handlers/management/**"
+      - "internal/pluginhost/**"
+      - "internal/util/proxy.go"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            proxybridge/go.sum
+
+      - name: Test and build the bridge
+        run: |
+          go -C proxybridge test -race -timeout=90s ./...
+          go -C proxybridge build -o "$RUNNER_TEMP/cli-proxy-bridge" .
+
+      - name: Test outbound proxy integration
+        run: |
+          CLIPROXY_PROXY_BRIDGE_TEST="$RUNNER_TEMP/cli-proxy-bridge" \
+            go test -count=1 -run '^TestTunnelProxy' \
+              ./sdk/proxyutil \
+              ./sdk/cliproxy/auth \
+              ./internal/runtime/executor \
+              ./internal/runtime/executor/helps \
+              ./internal/client/codex/live \
+              ./internal/api/handlers/management \
+              ./internal/pluginhost
